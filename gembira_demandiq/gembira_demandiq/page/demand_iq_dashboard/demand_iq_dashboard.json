@@ -1,0 +1,9 @@
+{
+  "doctype": "Page",
+  "name": "demand-iq-dashboard",
+  "page_name": "demand-iq-dashboard",
+  "title": "DemandIQ Dashboard",
+  "module": "Gembira DemandIQ",
+  "standard": "Yes",
+  "roles": []
+}

@@ -5,3 +5,27 @@
 tags
 gembira_demandiq/docs/current
 node_modules/
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Backup and temporary files
+*.bak
+*.bak.*
+*.cache
+* copy.py
+* copy *.py
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Frappe site configuration
+sites/
+
+# Experimental JavaScript copies
+* copy.js
+* copy *.js
