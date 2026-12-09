@@ -1,3 +1,4 @@
+#/home/gembira/frappe-bench/apps/gembira_demandiq/gembira_demandiq/repositories/stockout_quality.py
 import frappe
 from datetime import timedelta
 from frappe.utils import getdate
@@ -7,7 +8,8 @@ from gembira_demandiq.repositories.sales_invoice import (
 )
 
 from gembira_demandiq.repositories.stock_availability import (
-    get_stock_availability_dataset,
+    prepare_stock_availability_context,
+    _get_sparse_pair_day_row,
 )
 
 from gembira_demandiq.repositories.demand_profile import (
@@ -179,82 +181,22 @@ def _build_daily_demand_map(
 
 
 # =========================================================
-# DAILY AVAILABILITY MAP
+# SPARSE AVAILABILITY CONTEXT
 # =========================================================
 
-def _build_availability_map(
+def _build_availability_context(
     from_date,
     to_date,
     selected_warehouses,
     item_codes=None,
 ):
-    """
-    Build a daily stock-availability lookup.
-
-    Source:
-        Validated stock_availability V2.
-
-    Grain:
-        Posting Date x Item Code x Warehouse
-    """
-
-    availability_rows = (
-        get_stock_availability_dataset(
-            from_date=from_date,
-            to_date=to_date,
-            warehouses=selected_warehouses,
-            item_codes=item_codes,
-        )
+    """Prepare sparse stock availability without materializing calendar rows."""
+    return prepare_stock_availability_context(
+        from_date=from_date,
+        to_date=to_date,
+        warehouses=selected_warehouses,
+        item_codes=item_codes,
     )
-
-    availability_map = {}
-
-    for row in availability_rows:
-
-        item_code = row.get("item_code")
-        warehouse = row.get("warehouse")
-
-        if not item_code or not warehouse:
-            continue
-
-        posting_date = getdate(
-            row.get("posting_date")
-        )
-
-        key = (
-            item_code,
-            warehouse,
-            posting_date,
-        )
-
-        availability_map[key] = {
-            "availability_status": (
-                row.get("availability_status") or "UNKNOWN"
-            ),
-
-            "minimum_balance": row.get(
-                "minimum_balance"
-            ),
-
-            "closing_balance": row.get(
-                "closing_balance"
-            ),
-
-            "has_ledger_movement": int(
-                row.get("has_ledger_movement") or 0
-            ),
-
-            "availability_source": (
-                row.get("availability_source") or "UNKNOWN"
-            ),
-
-            "is_reconciled": row.get(
-                "is_reconciled"
-            ),
-        }
-
-    return availability_map
-
 
 def _normalize_item_codes(item_codes):
     """
@@ -284,7 +226,7 @@ def _normalize_item_codes(item_codes):
 # STOCKOUT QUALITY PROFILE BUILDER
 # =========================================================
 
-def get_stockout_quality_profiles(
+def _analyze_stockout_quality(
     from_date,
     to_date,
     categories=None,
@@ -358,7 +300,14 @@ def get_stockout_quality_profiles(
     )
 
     if not selected_warehouses:
-        return []
+        return {
+            "profiles": [],
+            "analysis_context": {
+                "calendar": calendar,
+                "demand_map": {},
+                "availability_context": None,
+            },
+        }
 
     # -----------------------------------------------------
     # 3. Load daily demand
@@ -374,17 +323,28 @@ def get_stockout_quality_profiles(
     )
 
     if not demand_pairs:
-        return []
+        return {
+            "profiles": [],
+            "analysis_context": {
+                "calendar": calendar,
+                "demand_map": demand_map,
+                "availability_context": None,
+            },
+        }
 
     # -----------------------------------------------------
     # 4. Load stock availability
     # -----------------------------------------------------
 
-    availability_map = _build_availability_map(
+    # Restrict sparse availability candidates to items that have demand.
+    # Profiles are still generated exclusively from demand_pairs below.
+    demand_item_codes = sorted({pair[0] for pair in demand_pairs})
+
+    availability_context = _build_availability_context(
         from_date=from_date,
         to_date=to_date,
         selected_warehouses=selected_warehouses,
-        item_codes=item_codes,
+        item_codes=demand_item_codes,
     )
 
     # -----------------------------------------------------
@@ -453,10 +413,11 @@ def get_stockout_quality_profiles(
                 {},
             )
 
-            availability = availability_map.get(
-                key,
-                {},
-            )
+            availability = _get_sparse_pair_day_row(
+                context=availability_context,
+                pair_key=(item_code, warehouse),
+                posting_date=posting_date,
+            ) or {}
 
             status = (
                 availability.get("availability_status")
@@ -685,7 +646,32 @@ def get_stockout_quality_profiles(
             ),
         })
 
-    return result
+    return {
+        "profiles": result,
+        "analysis_context": {
+            "calendar": calendar,
+            "demand_map": demand_map,
+            "availability_context": availability_context,
+        },
+    }
+
+
+def get_stockout_quality_profiles(
+    from_date,
+    to_date,
+    categories=None,
+    warehouse=None,
+    item_codes=None,
+):
+    """Backward-compatible public API returning quality profiles only."""
+    analysis = _analyze_stockout_quality(
+        from_date=from_date,
+        to_date=to_date,
+        categories=categories,
+        warehouse=warehouse,
+        item_codes=item_codes,
+    )
+    return analysis["profiles"]
 
 
 # =========================================================

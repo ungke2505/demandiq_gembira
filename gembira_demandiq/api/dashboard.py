@@ -463,3 +463,468 @@ def get_filter_options():
     return {
         "warehouses": _get_retail_warehouses(),
     }
+
+
+# =====================================================
+# DASHBOARD METHODOLOGY CONFIGURATION
+# =====================================================
+
+@frappe.whitelist()
+def get_methodology_config():
+    """
+    Return the actual calculation configuration used by DemandIQ.
+
+    Configuration values are imported directly from repository
+    constants to prevent dashboard documentation from drifting
+    away from the calculation engine.
+
+    This endpoint is read-only.
+    """
+
+    _validate_access()
+
+    from gembira_demandiq.repositories.demand_profile import (
+        ADI_THRESHOLD,
+        CV_SQUARED_THRESHOLD,
+        MIN_DEMAND_OCCURRENCES,
+    )
+
+    from gembira_demandiq.repositories.stock_availability import (
+        BALANCE_TOLERANCE,
+    )
+
+    from gembira_demandiq.repositories.stockout_impact import (
+        MIN_AVAILABILITY_COVERAGE_PCT,
+        MIN_DEMAND_SALES_DAYS,
+        STOCKOUT_INVESTIGATION_THRESHOLD,
+        IMPACT_LEVEL_THRESHOLDS,
+        IMPACT_WEIGHTS,
+    )
+
+    return {
+        "demand_profile": {
+            "title": "Demand Classification",
+            "description": (
+                "Demand patterns are classified using "
+                "Average Demand Interval (ADI) and "
+                "Squared Coefficient of Variation (CV²)."
+            ),
+            "parameters": [
+                {
+                    "key": "adi_threshold",
+                    "label": "ADI Threshold",
+                    "value": ADI_THRESHOLD,
+                    "unit": "ratio",
+                    "description": (
+                        "Boundary used to distinguish relatively "
+                        "frequent demand from intermittent demand. "
+                        "ADI values greater than or equal to this "
+                        "threshold are considered intermittent."
+                    ),
+                },
+                {
+                    "key": "cv_squared_threshold",
+                    "label": "CV² Threshold",
+                    "value": CV_SQUARED_THRESHOLD,
+                    "unit": "ratio",
+                    "description": (
+                        "Boundary used to distinguish relatively "
+                        "stable demand quantities from highly "
+                        "variable demand quantities. CV² values "
+                        "greater than or equal to this threshold "
+                        "are considered variable."
+                    ),
+                },
+                {
+                    "key": "min_demand_occurrences",
+                    "label": "Minimum Demand Occurrences",
+                    "value": MIN_DEMAND_OCCURRENCES,
+                    "unit": "sales days",
+                    "description": (
+                        "Minimum number of days with positive "
+                        "sales required before a demand pattern "
+                        "can be classified."
+                    ),
+                },
+            ],
+            "formulas": [
+                {
+                    "label": "ADI",
+                    "formula": (
+                        "Calendar Days / Positive Sales Days"
+                    ),
+                    "description": (
+                        "Average interval between days with "
+                        "positive sales."
+                    ),
+                },
+                {
+                    "label": "CV²",
+                    "formula": (
+                        "Population Variance / Mean Positive "
+                        "Daily Demand²"
+                    ),
+                    "description": (
+                        "Measures variation in positive daily "
+                        "demand quantities. Zero-sales days are "
+                        "not included in this CV² calculation."
+                    ),
+                },
+                {
+                    "label": "Demand Frequency",
+                    "formula": (
+                        "Positive Sales Days / Calendar Days × 100%"
+                    ),
+                    "description": (
+                        "Percentage of calendar days with "
+                        "positive sales."
+                    ),
+                },
+            ],
+            "classification": [
+                {
+                    "pattern": "SMOOTH",
+                    "condition": (
+                        "ADI < threshold and CV² < threshold"
+                    ),
+                    "description": (
+                        "Demand occurs relatively frequently "
+                        "with relatively stable quantities."
+                    ),
+                },
+                {
+                    "pattern": "ERRATIC",
+                    "condition": (
+                        "ADI < threshold and CV² >= threshold"
+                    ),
+                    "description": (
+                        "Demand occurs relatively frequently "
+                        "but quantities vary significantly."
+                    ),
+                },
+                {
+                    "pattern": "INTERMITTENT",
+                    "condition": (
+                        "ADI >= threshold and CV² < threshold"
+                    ),
+                    "description": (
+                        "Demand occurs infrequently with "
+                        "relatively stable positive quantities."
+                    ),
+                },
+                {
+                    "pattern": "LUMPY",
+                    "condition": (
+                        "ADI >= threshold and CV² >= threshold"
+                    ),
+                    "description": (
+                        "Demand occurs infrequently and "
+                        "positive quantities vary significantly."
+                    ),
+                },
+            ],
+            "limitations": [
+                (
+                    "Profiles with fewer than the minimum "
+                    "positive sales days are classified as "
+                    "INSUFFICIENT_HISTORY."
+                ),
+                (
+                    "RETURN_ONLY and NO_POSITIVE_SALES are "
+                    "special statuses, not demand patterns."
+                ),
+                (
+                    "Demand is based on observed submitted "
+                    "Sales Invoice transactions. It is not "
+                    "adjusted for stockout-related lost demand."
+                ),
+            ],
+        },
+
+        "stock_availability": {
+            "title": "Stock Availability Methodology",
+            "description": (
+                "Daily availability is reconstructed from "
+                "Stock Ledger Entry balances."
+            ),
+            "parameters": [
+                {
+                    "key": "balance_tolerance",
+                    "label": "Balance Tolerance",
+                    "value": BALANCE_TOLERANCE,
+                    "unit": "stock quantity",
+                    "description": (
+                        "Small numerical tolerance used when "
+                        "classifying zero and negative stock "
+                        "balances."
+                    ),
+                },
+            ],
+            "statuses": [
+                {
+                    "status": "AVAILABLE",
+                    "description": (
+                        "Minimum observed daily balance is "
+                        "greater than the balance tolerance."
+                    ),
+                },
+                {
+                    "status": "STOCKOUT",
+                    "description": (
+                        "Minimum observed daily balance is "
+                        "within the zero-balance tolerance."
+                    ),
+                },
+                {
+                    "status": "NEGATIVE_STOCK",
+                    "description": (
+                        "Minimum observed daily balance is "
+                        "below the negative balance tolerance."
+                    ),
+                },
+                {
+                    "status": "UNKNOWN",
+                    "description": (
+                        "Opening or minimum balance cannot "
+                        "be established reliably from the "
+                        "available ledger evidence."
+                    ),
+                },
+            ],
+            "limitations": [
+                (
+                    "Candidate pairs include SKU-Warehouse "
+                    "combinations with submitted Sales Invoice "
+                    "demand or active Stock Ledger Entry "
+                    "movement during the selected period."
+                ),
+                (
+                    "A first Stock Reconciliation entry does "
+                    "not independently establish its opening "
+                    "balance."
+                ),
+                (
+                    "UNKNOWN is not treated as AVAILABLE or "
+                    "STOCKOUT."
+                ),
+            ],
+        },
+
+        "stockout_quality": {
+            "title": "Stockout Quality Methodology",
+            "description": (
+                "Availability and stockout rates are calculated "
+                "from known SKU-Warehouse daily observations."
+            ),
+            "formulas": [
+                {
+                    "label": "Availability Rate",
+                    "formula": (
+                        "Available Days / Known Availability "
+                        "Days × 100%"
+                    ),
+                },
+                {
+                    "label": "Stockout Rate",
+                    "formula": (
+                        "Stockout Exposure Days / Known "
+                        "Availability Days × 100%"
+                    ),
+                },
+                {
+                    "label": "Availability Coverage",
+                    "formula": (
+                        "Known Availability Days / Calendar "
+                        "Days × 100%"
+                    ),
+                },
+                {
+                    "label": "Unknown Rate",
+                    "formula": (
+                        "Unknown Days / Calendar Days × 100%"
+                    ),
+                },
+            ],
+            "limitations": [
+                (
+                    "UNKNOWN days are excluded from availability "
+                    "and stockout rate denominators."
+                ),
+                (
+                    "NEGATIVE_STOCK is counted separately and "
+                    "also included in stockout exposure."
+                ),
+                (
+                    "Observed sales during stockout are recorded "
+                    "as observed sales only. Lost sales are not "
+                    "estimated."
+                ),
+                (
+                    "Quality profiles include demand-relevant "
+                    "SKU-Warehouse combinations only."
+                ),
+                (
+                    "Quantities are not aggregated across SKUs "
+                    "with different stock UOMs."
+                ),
+            ],
+        },
+
+        "stockout_impact": {
+            "title": "Stockout Impact Analysis",
+            "description": (
+                "A weighted screening score used to prioritize "
+                "SKU-Warehouse profiles for investigation."
+            ),
+            "parameters": [
+                {
+                    "key": "min_availability_coverage_pct",
+                    "label": "Minimum Availability Coverage",
+                    "value": MIN_AVAILABILITY_COVERAGE_PCT,
+                    "unit": "%",
+                    "description": (
+                        "Minimum known availability coverage "
+                        "required for sufficient data confidence."
+                    ),
+                },
+                {
+                    "key": "min_demand_sales_days",
+                    "label": "Minimum Demand Sales Days",
+                    "value": MIN_DEMAND_SALES_DAYS,
+                    "unit": "sales days",
+                    "description": (
+                        "Minimum number of positive sales days "
+                        "required for sufficient demand history."
+                    ),
+                },
+                {
+                    "key": "stockout_investigation_threshold",
+                    "label": "Stockout Investigation Threshold",
+                    "value": STOCKOUT_INVESTIGATION_THRESHOLD,
+                    "unit": "%",
+                    "description": (
+                        "Stockout rate at or above this threshold "
+                        "causes profiles with insufficient data "
+                        "confidence to be marked INVESTIGATE."
+                    ),
+                },
+            ],
+            "impact_levels": [
+                {
+                    "level": "CRITICAL",
+                    "minimum_score": (
+                        IMPACT_LEVEL_THRESHOLDS["CRITICAL"]
+                    ),
+                    "description": (
+                        "Highest impact-priority classification."
+                    ),
+                },
+                {
+                    "level": "HIGH",
+                    "minimum_score": (
+                        IMPACT_LEVEL_THRESHOLDS["HIGH"]
+                    ),
+                    "description": (
+                        "High impact-priority classification."
+                    ),
+                },
+                {
+                    "level": "MEDIUM",
+                    "minimum_score": (
+                        IMPACT_LEVEL_THRESHOLDS["MEDIUM"]
+                    ),
+                    "description": (
+                        "Medium impact-priority classification."
+                    ),
+                },
+                {
+                    "level": "LOW",
+                    "minimum_score": (
+                        IMPACT_LEVEL_THRESHOLDS["MEDIUM"]
+                    ),
+                    "description": (
+                        "Score below the MEDIUM threshold."
+                    ),
+                },
+            ],
+            "weights": [
+                {
+                    "key": "stockout_exposure",
+                    "label": "Stockout Exposure",
+                    "value": IMPACT_WEIGHTS["stockout_exposure"],
+                    "percentage": (
+                        IMPACT_WEIGHTS["stockout_exposure"] * 100
+                    ),
+                    "description": (
+                        "Contribution from stockout exposure rate."
+                    ),
+                },
+                {
+                    "key": "demand_frequency",
+                    "label": "Demand Frequency",
+                    "value": IMPACT_WEIGHTS["demand_frequency"],
+                    "percentage": (
+                        IMPACT_WEIGHTS["demand_frequency"] * 100
+                    ),
+                    "description": (
+                        "Contribution from positive sales-day "
+                        "frequency."
+                    ),
+                },
+                {
+                    "key": "sales_stockout_overlap",
+                    "label": "Sales-Stockout Overlap",
+                    "value": IMPACT_WEIGHTS[
+                        "sales_stockout_overlap"
+                    ],
+                    "percentage": (
+                        IMPACT_WEIGHTS[
+                            "sales_stockout_overlap"
+                        ] * 100
+                    ),
+                    "description": (
+                        "Contribution from the percentage of "
+                        "positive sales days that overlap with "
+                        "stockout or negative-stock conditions."
+                    ),
+                },
+            ],
+            "formula": (
+                "(Stockout Rate × Stockout Exposure Weight) + "
+                "(Demand Frequency × Demand Frequency Weight) + "
+                "(Sales-Stockout Overlap × Overlap Weight)"
+            ),
+            "limitations": [
+                (
+                    "Impact Score is a prioritization indicator, "
+                    "not a lost-sales estimate."
+                ),
+                (
+                    "Impact Score is not an automatic reorder "
+                    "quantity or replenishment recommendation."
+                ),
+                (
+                    "Profiles without sufficient data confidence "
+                    "are not classified using the normal impact "
+                    "score thresholds."
+                ),
+                (
+                    "A profile with insufficient confidence and "
+                    "stockout rate at or above the investigation "
+                    "threshold is classified as INVESTIGATE."
+                ),
+                (
+                    "A profile with insufficient confidence and "
+                    "stockout rate below the investigation "
+                    "threshold is classified as INSUFFICIENT_DATA."
+                ),
+            ],
+        },
+
+        "scope": {
+            "warehouse_categories": ["RETAIL"],
+            "demand_source": "Submitted Sales Invoice",
+            "availability_source": "Active Stock Ledger Entry",
+            "grain": "SKU x Warehouse",
+        },
+    }

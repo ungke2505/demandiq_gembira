@@ -1,4 +1,3 @@
-
 import frappe
 from frappe.utils import getdate
 
@@ -7,7 +6,12 @@ from gembira_demandiq.repositories.demand_profile import (
 )
 
 from gembira_demandiq.repositories.stockout_quality import (
-    get_stockout_quality_profiles,
+    _analyze_stockout_quality,
+)
+
+from gembira_demandiq.repositories.stockout_financial_impact import (
+    calculate_stockout_financial_impact,
+    prefetch_wholesale_prices,
 )
 
 
@@ -327,8 +331,8 @@ def get_stockout_impact_profiles(
         - Data confidence
 
     Important limitations:
-        - Does not estimate lost sales.
-        - Does not infer demand during stockout.
+        - Operational impact score does not estimate lost sales.
+        - ELGP is a separate screening estimate, not actual accounting loss.
         - Does not compare quantities across different
           stock UOMs.
         - Does not generate reorder quantities.
@@ -364,12 +368,15 @@ def get_stockout_impact_profiles(
     # 3. Build stockout quality profiles
     # -----------------------------------------------------
 
-    quality_profiles = get_stockout_quality_profiles(
+    quality_analysis = _analyze_stockout_quality(
         from_date=from_date,
         to_date=to_date,
         categories=categories,
         warehouse=warehouse,
     )
+
+    quality_profiles = quality_analysis["profiles"]
+    analysis_context = quality_analysis["analysis_context"]
 
     quality_map = _build_profile_map(
         quality_profiles
@@ -388,6 +395,21 @@ def get_stockout_impact_profiles(
     # -----------------------------------------------------
 
     result = []
+    financial_price_cache = {}
+    financial_hpp_cache = {}
+    financial_currency_cache = {}
+
+    # Prefetch area-specific Item Price rows in bounded batches.
+    # This replaces repeated Sales Invoice Item aggregation per SKU-period.
+    financial_profile_keys = [
+        key for key in demand_map
+        if key in quality_map
+    ]
+    prefetch_wholesale_prices(
+        profile_keys=financial_profile_keys,
+        analysis_context=analysis_context,
+        cache=financial_price_cache,
+    )
 
     for key, demand in demand_map.items():
 
@@ -692,6 +714,31 @@ def get_stockout_impact_profiles(
             ),
         }
 
+        # Financial screening estimate is appended independently.
+        # It does not participate in confidence, score, level, or sorting.
+        if availability_found:
+            financial_data = calculate_stockout_financial_impact(
+                item_code=key[0],
+                warehouse=key[1],
+                analysis_context=analysis_context,
+                price_cache=financial_price_cache,
+                hpp_cache=financial_hpp_cache,
+                currency_cache=financial_currency_cache,
+            )
+        else:
+            financial_data = {
+                "estimated_lost_demand_qty": None,
+                "estimated_lost_gross_profit": None,
+                "financial_estimate_currency": None,
+                "financial_estimate_method": "METHOD_B_AVAILABLE_DAY_AVERAGE_WITH_PRECEDING_AVAILABLE_PERIOD_PRICE",
+                "financial_estimate_status": "NO_AVAILABILITY_PROFILE",
+                "financial_estimate_available_days": 0,
+                "financial_estimate_available_gross_sales_qty": None,
+                "financial_estimate_avg_available_daily_sales": None,
+                "financial_estimate_stockout_periods": [],
+            }
+
+        profile.update(financial_data)
         result.append(profile)
 
     # -----------------------------------------------------

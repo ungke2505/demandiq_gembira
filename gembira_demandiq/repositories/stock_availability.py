@@ -1,6 +1,7 @@
 #/home/gembira/frappe-bench/apps/gembira_demandiq/gembira_demandiq/repositories/stock_availability.py
 import frappe
 from datetime import timedelta
+from bisect import bisect_right
 from frappe.utils import getdate
 
 
@@ -143,10 +144,7 @@ def _get_period_ledger_rows(
 
     query = """
         SELECT
-            sle.name,
             sle.posting_date,
-            sle.posting_time,
-            sle.creation,
             sle.item_code,
             sle.warehouse,
             sle.actual_qty,
@@ -154,12 +152,12 @@ def _get_period_ledger_rows(
             sle.voucher_type
         FROM `tabStock Ledger Entry` sle
         FORCE INDEX (`sle_item_warehouse_postdate_filter`)
-        INNER JOIN `tabItem` item
+        STRAIGHT_JOIN `tabItem` item
             ON item.name = sle.item_code
         WHERE {where_clause}
         ORDER BY
-            sle.warehouse,
             sle.item_code,
+            sle.warehouse,
             sle.posting_date,
             sle.posting_time,
             sle.creation,
@@ -169,7 +167,12 @@ def _get_period_ledger_rows(
     params = [from_date, to_date]
     params.extend(dimension_params)
 
-    return frappe.db.sql(query, tuple(params), as_dict=True)
+    return frappe.db.sql(
+        query,
+        tuple(params),
+        as_dict=True,
+        as_iterator=True,
+    )
 
 
 def _build_candidate_pairs(demand_pairs, period_ledger_rows):
@@ -323,13 +326,11 @@ def _finalize_daily_accumulator(accumulator):
     if opening_balance is None or closing_balance is None:
         minimum_balance = None
     else:
-        observed_balances = [opening_balance]
-        observed_balances.extend(
-            balance
-            for balance in transaction_balances
-            if balance is not None
-        )
-        minimum_balance = min(observed_balances)
+        minimum_balance = opening_balance
+
+        for balance in transaction_balances:
+            if balance is not None and balance < minimum_balance:
+                minimum_balance = balance
 
     if opening_balance is None or closing_balance is None:
         balance_difference = None
@@ -567,9 +568,10 @@ def get_stock_availability_dataset(
     It does not attempt to list every warehouse balance for items that had
     neither demand nor SLE movement during the period.
 
-    Period movements are fetched using a date-range query. Opening balances
-    are fetched separately in batches using the latest active pre-period SLE
-    snapshot for each candidate pair.
+    Period SLE rows are streamed twice using the same date-range query:
+    first to discover candidate pairs, then to build daily movements.
+    Opening balances are fetched separately in batches using the latest active
+    pre-period SLE snapshot for each candidate pair.
 
     Days before a pair's first-ever in-period SLE remain UNKNOWN. A first
     non-Stock-Reconciliation SLE may establish that day's opening balance
@@ -591,7 +593,9 @@ def get_stock_availability_dataset(
         item_codes=item_codes,
     )
 
-    period_ledger_rows = _get_period_ledger_rows(
+    # Pass 1: stream period SLE rows to discover candidate item/warehouse pairs.
+    # The iterator is consumed here and is not retained in memory.
+    candidate_ledger_rows = _get_period_ledger_rows(
         from_date=from_date,
         to_date=to_date,
         warehouses=warehouses,
@@ -600,7 +604,7 @@ def get_stock_availability_dataset(
 
     pairs = _build_candidate_pairs(
         demand_pairs=demand_pairs,
-        period_ledger_rows=period_ledger_rows,
+        period_ledger_rows=candidate_ledger_rows,
     )
 
     if not pairs:
@@ -611,8 +615,17 @@ def get_stock_availability_dataset(
         from_date=from_date,
     )
 
+    # Pass 2: query the same ordered SLE range again and stream it directly
+    # into the daily accumulator. Do not materialize raw SLE rows as a list.
+    daily_ledger_rows = _get_period_ledger_rows(
+        from_date=from_date,
+        to_date=to_date,
+        warehouses=warehouses,
+        item_codes=item_codes,
+    )
+
     movements_by_pair = _build_daily_movements(
-        period_ledger_rows=period_ledger_rows,
+        period_ledger_rows=daily_ledger_rows,
         prior_map=prior_map,
         from_date=from_date,
     )
@@ -846,3 +859,542 @@ def get_stock_availability_summary(dataset):
     summary["calendar_days"] = len(date_set)
 
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Sparse stock-availability dataset
+# ---------------------------------------------------------------------------
+#
+# The legacy dataset above intentionally remains available as a regression
+# oracle. The sparse path stores only one record per item/warehouse movement
+# day. Carry-forward rows are derived when a summary or page is requested.
+
+
+def prepare_stock_availability_context(
+    from_date,
+    to_date,
+    warehouses=None,
+    item_codes=None,
+):
+    """
+    Prepare the sparse source context for one dashboard request.
+
+    The context contains:
+        - candidate item/warehouse pairs,
+        - the latest pre-period SLE snapshot for each pair,
+        - aggregated daily movement records only.
+
+    No carry-forward calendar rows are materialized here.
+    """
+    from_date, to_date = _validate_date_range(from_date, to_date)
+
+    warehouses = _normalize_filter(warehouses, "Warehouse")
+    item_codes = _normalize_filter(item_codes, "Item code")
+
+    demand_pairs = _get_demand_pairs(
+        from_date=from_date,
+        to_date=to_date,
+        warehouses=warehouses,
+        item_codes=item_codes,
+    )
+
+    # Pass 1 discovers candidate pairs. The SLE result is streamed and not
+    # retained after candidate-pair discovery.
+    candidate_ledger_rows = _get_period_ledger_rows(
+        from_date=from_date,
+        to_date=to_date,
+        warehouses=warehouses,
+        item_codes=item_codes,
+    )
+
+    pairs = _build_candidate_pairs(
+        demand_pairs=demand_pairs,
+        period_ledger_rows=candidate_ledger_rows,
+    )
+
+    if not pairs:
+        return {
+            "from_date": from_date,
+            "to_date": to_date,
+            "pairs": [],
+            "prior_map": {},
+            "movements_by_pair": {},
+            "movement_dates_by_pair": {},
+            "warehouses": warehouses,
+            "item_codes": item_codes,
+        }
+
+    prior_map = _get_prior_balances(
+        pairs=pairs,
+        from_date=from_date,
+    )
+
+    # Pass 2 rebuilds daily movements from the same ordered SLE range.
+    # Only movement days are retained; no calendar-day expansion occurs.
+    period_ledger_rows = _get_period_ledger_rows(
+        from_date=from_date,
+        to_date=to_date,
+        warehouses=warehouses,
+        item_codes=item_codes,
+    )
+
+    movements_by_pair = _build_daily_movements(
+        period_ledger_rows=period_ledger_rows,
+        prior_map=prior_map,
+        from_date=from_date,
+    )
+
+    movement_dates_by_pair = {
+        pair_key: [
+            getdate(movement["posting_date"])
+            for movement in movements
+        ]
+        for pair_key, movements in movements_by_pair.items()
+    }
+
+    return {
+        "from_date": from_date,
+        "to_date": to_date,
+        "pairs": pairs,
+        "prior_map": prior_map,
+        "movements_by_pair": movements_by_pair,
+        "movement_dates_by_pair": movement_dates_by_pair,
+        "warehouses": warehouses,
+        "item_codes": item_codes,
+    }
+
+
+def _sparse_pair_prior_balance(context, pair_key):
+    prior = context["prior_map"].get(pair_key) or {}
+    prior_exists = bool(prior.get("prior_ledger_name"))
+
+    prior_balance = (
+        prior.get("prior_closing_balance")
+        if prior_exists
+        else None
+    )
+
+    return prior_exists, prior_balance
+
+
+def _build_sparse_movement_row(
+    posting_date,
+    item_code,
+    warehouse,
+    movement,
+):
+    availability = _classify_availability(
+        movement.get("minimum_balance")
+    )
+
+    return {
+        "posting_date": posting_date,
+        "item_code": item_code,
+        "warehouse": warehouse,
+
+        "opening_balance": movement.get("opening_balance"),
+        "incoming_qty": movement.get("incoming_qty") or 0,
+        "outgoing_qty": movement.get("outgoing_qty") or 0,
+        "net_movement_qty": movement.get("net_movement_qty") or 0,
+
+        "reconciliation_adjustment_qty": (
+            movement.get("reconciliation_adjustment_qty") or 0
+        ),
+        "unexplained_adjustment_qty": (
+            movement.get("unexplained_adjustment_qty") or 0
+        ),
+
+        "minimum_balance": movement.get("minimum_balance"),
+        "closing_balance": movement.get("closing_balance"),
+
+        "stockout_flag": availability["stockout_flag"],
+        "negative_stock_flag": availability["negative_stock_flag"],
+        "availability_status": availability["availability_status"],
+
+        "has_ledger_movement": 1,
+        "ledger_rows": movement.get("ledger_rows") or 0,
+        "opening_balance_source": (
+            movement.get("opening_balance_source") or "UNKNOWN"
+        ),
+        "availability_source": "DAILY_LEDGER",
+
+        "is_reconciled": movement.get("is_reconciled"),
+        "balance_difference": movement.get("balance_difference"),
+        "reconciliation_adjustment_rows": (
+            movement.get("reconciliation_adjustment_rows") or 0
+        ),
+        "unexplained_adjustment_rows": (
+            movement.get("unexplained_adjustment_rows") or 0
+        ),
+        "unresolved_initial_reconciliation_rows": (
+            movement.get("unresolved_initial_reconciliation_rows") or 0
+        ),
+    }
+
+
+def _build_sparse_carry_row(
+    posting_date,
+    item_code,
+    warehouse,
+    current_balance,
+    initial_opening_source,
+    from_date,
+):
+    availability = _classify_availability(current_balance)
+
+    return {
+        "posting_date": posting_date,
+        "item_code": item_code,
+        "warehouse": warehouse,
+
+        "opening_balance": current_balance,
+        "incoming_qty": 0,
+        "outgoing_qty": 0,
+        "net_movement_qty": 0,
+
+        "reconciliation_adjustment_qty": 0,
+        "unexplained_adjustment_qty": 0,
+
+        "minimum_balance": current_balance,
+        "closing_balance": current_balance,
+
+        "stockout_flag": availability["stockout_flag"],
+        "negative_stock_flag": availability["negative_stock_flag"],
+        "availability_status": availability["availability_status"],
+
+        "has_ledger_movement": 0,
+        "ledger_rows": 0,
+        "opening_balance_source": (
+            initial_opening_source
+            if posting_date == from_date
+            else "CARRIED_FORWARD"
+        ),
+        "availability_source": (
+            "CARRIED_FORWARD"
+            if current_balance is not None
+            else "UNKNOWN"
+        ),
+
+        "is_reconciled": None,
+        "balance_difference": None,
+        "reconciliation_adjustment_rows": 0,
+        "unexplained_adjustment_rows": 0,
+        "unresolved_initial_reconciliation_rows": 0,
+    }
+
+
+def _get_sparse_pair_day_row(context, pair_key, posting_date):
+    """
+    Build one logical daily row for a pair/date without expanding other days.
+    """
+    item_code, warehouse = pair_key
+    movements = context["movements_by_pair"].get(pair_key) or []
+    movement_dates = context["movement_dates_by_pair"].get(pair_key) or []
+
+    movement_index = bisect_right(movement_dates, posting_date) - 1
+
+    if (
+        movement_index >= 0
+        and movement_dates[movement_index] == posting_date
+    ):
+        movement = movements[movement_index]
+        return _build_sparse_movement_row(
+            posting_date=posting_date,
+            item_code=item_code,
+            warehouse=warehouse,
+            movement=movement,
+        )
+
+    if movement_index >= 0:
+        current_balance = movements[movement_index].get("closing_balance")
+    else:
+        _, current_balance = _sparse_pair_prior_balance(
+            context,
+            pair_key,
+        )
+
+    prior_exists, prior_balance = _sparse_pair_prior_balance(
+        context,
+        pair_key,
+    )
+
+    initial_opening_source = (
+        "PRE_PERIOD_LEDGER"
+        if prior_exists and prior_balance is not None
+        else "UNKNOWN"
+    )
+
+    return _build_sparse_carry_row(
+        posting_date=posting_date,
+        item_code=item_code,
+        warehouse=warehouse,
+        current_balance=current_balance,
+        initial_opening_source=initial_opening_source,
+        from_date=context["from_date"],
+    )
+
+
+def iter_stock_availability_rows(context, pairs=None):
+    """
+    Lazily yield daily rows in dashboard order:
+
+        posting_date DESC, warehouse DESC, item_code DESC
+
+    This generator is intended for exports, downstream calculations, and
+    small-period regression tests. Dashboard pagination should use
+    get_stock_availability_page() instead.
+    """
+    from_date = context["from_date"]
+    to_date = context["to_date"]
+
+    selected_pairs = (
+        list(context["pairs"])
+        if pairs is None
+        else list(pairs)
+    )
+    selected_pairs.sort(
+        key=lambda pair: (pair[1], pair[0]),
+        reverse=True,
+    )
+
+    posting_date = to_date
+
+    while posting_date >= from_date:
+        for pair_key in selected_pairs:
+            yield _get_sparse_pair_day_row(
+                context=context,
+                pair_key=pair_key,
+                posting_date=posting_date,
+            )
+
+        posting_date -= timedelta(days=1)
+
+
+def get_stock_availability_page(
+    context,
+    offset=0,
+    page_length=50,
+    pairs=None,
+):
+    """
+    Return only the requested page of daily rows.
+
+    Pair filters should be applied to `pairs` by the API before calling this
+    function. Summary calculation remains based on the unfiltered context.
+    """
+    try:
+        offset = int(offset or 0)
+        page_length = int(page_length or 0)
+    except (TypeError, ValueError):
+        frappe.throw("offset and page_length must be integers.")
+
+    if offset < 0:
+        frappe.throw("offset cannot be negative.")
+
+    if page_length < 0:
+        frappe.throw("page_length cannot be negative.")
+
+    if page_length == 0:
+        return []
+
+    selected_pairs = (
+        list(context["pairs"])
+        if pairs is None
+        else list(pairs)
+    )
+    selected_pairs.sort(
+        key=lambda pair: (pair[1], pair[0]),
+        reverse=True,
+    )
+
+    total_pairs = len(selected_pairs)
+    if not total_pairs:
+        return []
+
+    total_days = (
+        context["to_date"] - context["from_date"]
+    ).days + 1
+    total_rows = total_days * total_pairs
+
+    if offset >= total_rows:
+        return []
+
+    stop = min(offset + page_length, total_rows)
+    result = []
+
+    for row_index in range(offset, stop):
+        day_index, pair_index = divmod(row_index, total_pairs)
+        posting_date = context["to_date"] - timedelta(days=day_index)
+        pair_key = selected_pairs[pair_index]
+
+        result.append(
+            _get_sparse_pair_day_row(
+                context=context,
+                pair_key=pair_key,
+                posting_date=posting_date,
+            )
+        )
+
+    return result
+
+
+def _increment_summary_status(summary, status, count=1):
+    status = status or "UNKNOWN"
+    counts = summary["availability_status_counts"]
+    counts[status] = counts.get(status, 0) + count
+
+    if status == "AVAILABLE":
+        summary["available_rows"] += count
+    elif status == "STOCKOUT":
+        summary["stockout_rows"] += count
+    elif status == "NEGATIVE_STOCK":
+        summary["stockout_rows"] += count
+        summary["negative_stock_rows"] += count
+    else:
+        summary["unknown_rows"] += count
+
+
+def _increment_summary_source(summary, source, count=1):
+    source = source or "UNKNOWN"
+    counts = summary["availability_source_counts"]
+    counts[source] = counts.get(source, 0) + count
+
+
+def _add_sparse_gap(summary, gap_days, balance):
+    """
+    Add a run of carry-forward days to summary counters without creating rows.
+    """
+    if gap_days <= 0:
+        return
+
+    availability = _classify_availability(balance)
+    status = availability["availability_status"]
+    source = "CARRIED_FORWARD" if balance is not None else "UNKNOWN"
+
+    summary["carried_forward_rows"] += gap_days
+    _increment_summary_status(summary, status, gap_days)
+    _increment_summary_source(summary, source, gap_days)
+
+
+def _summarize_sparse_pair(
+    summary,
+    movements,
+    prior_balance,
+    from_date,
+    to_date,
+):
+    """
+    Summarize one pair by counting movement days and carry-forward intervals.
+    """
+    cursor_date = from_date
+    current_balance = prior_balance
+
+    for movement in movements:
+        movement_date = getdate(movement["posting_date"])
+
+        # Days before this movement carry the prior closing balance.
+        gap_days = (movement_date - cursor_date).days
+        _add_sparse_gap(
+            summary=summary,
+            gap_days=gap_days,
+            balance=current_balance,
+        )
+
+        # The movement day is classified using its intraday minimum balance,
+        # exactly as in the legacy daily dataset.
+        status = movement.get("stockout_status") or "UNKNOWN"
+        summary["movement_rows"] += 1
+        _increment_summary_status(summary, status)
+        _increment_summary_source(summary, "DAILY_LEDGER")
+
+        current_balance = movement.get("closing_balance")
+        cursor_date = movement_date + timedelta(days=1)
+
+    # Remaining days after the final movement carry its closing balance.
+    trailing_gap_days = (to_date - cursor_date).days + 1
+    _add_sparse_gap(
+        summary=summary,
+        gap_days=trailing_gap_days,
+        balance=current_balance,
+    )
+
+
+def get_stock_availability_summary_sparse(context):
+    """
+    Summarize the full logical daily dataset without materializing daily rows.
+
+    Quantities are deliberately not summed across SKUs because stock UOMs
+    may differ between items.
+    """
+    pairs = context["pairs"]
+    from_date = context["from_date"]
+    to_date = context["to_date"]
+
+    summary = {
+        "total_rows": 0,
+        "unique_skus": 0,
+        "unique_warehouses": 0,
+        "calendar_days": 0,
+
+        "movement_rows": 0,
+        "carried_forward_rows": 0,
+
+        "available_rows": 0,
+        "stockout_rows": 0,
+        "negative_stock_rows": 0,
+        "unknown_rows": 0,
+
+        "availability_status_counts": {},
+        "availability_source_counts": {},
+    }
+
+    if not pairs:
+        return summary
+
+    calendar_days = (to_date - from_date).days + 1
+    summary["unique_skus"] = len({
+        item_code for item_code, _ in pairs
+    })
+    summary["unique_warehouses"] = len({
+        warehouse for _, warehouse in pairs
+    })
+    summary["calendar_days"] = calendar_days
+    summary["total_rows"] = len(pairs) * calendar_days
+
+    for pair_key in pairs:
+        _, prior_balance = _sparse_pair_prior_balance(
+            context,
+            pair_key,
+        )
+
+        _summarize_sparse_pair(
+            summary=summary,
+            movements=context["movements_by_pair"].get(pair_key) or [],
+            prior_balance=prior_balance,
+            from_date=from_date,
+            to_date=to_date,
+        )
+
+    # Catch malformed movement streams rather than silently returning a
+    # summary whose row counts do not match the logical daily dataset.
+    expected_carried_rows = (
+        summary["total_rows"] - summary["movement_rows"]
+    )
+    if summary["carried_forward_rows"] != expected_carried_rows:
+        frappe.throw(
+            "Sparse stock availability summary row-count mismatch."
+        )
+
+    return summary
+
+
+def get_stock_availability_ordered_pairs(context):
+    """
+    Return candidate pairs in dashboard table order:
+    warehouse DESC, item_code DESC.
+    """
+    return sorted(
+        context["pairs"],
+        key=lambda pair: (pair[1], pair[0]),
+        reverse=True,
+    )
